@@ -1,0 +1,22 @@
+{
+  "total_samples": 16289,
+  "printed_samples": 5225,
+  "handwriting_and_augmented_samples": 11064,
+  "user_taught_samples": 0,
+  "feature_dim": 64,
+  "n_neighbors": 3,
+  "cv_5fold_accuracy_mean": 0.975873205428248,
+  "cv_5fold_accuracy_std": 0.002141639195097769,
+  "class_counts": {
+    "1": 1783,
+    "2": 1792,
+    "3": 1810,
+    "4": 1842,
+    "5": 1822,
+    "6": 1829,
+    "7": 1767,
+    "8": 1814,
+    "9": 1830
+  },
+  "build_time_sec": 18.117
+}

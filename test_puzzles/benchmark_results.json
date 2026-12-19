@@ -6,7 +6,7 @@
   "digit_accuracy_pct": 100.0,
   "solve_rate_pct": 100.0,
   "puzzles_solved": 60,
-  "avg_time_ms": 64.284,
+  "avg_time_ms": 63.635,
   "per_angle": {
     "angle0_flat": {
       "cases": 20,
@@ -15,7 +15,7 @@
       "digits_ok": 603,
       "digits_tot": 603,
       "solved": 20,
-      "time_sum": 1.3702322289755102
+      "time_sum": 1.3235178399845609
     },
     "angle1_moderate": {
       "cases": 20,
@@ -24,7 +24,7 @@
       "digits_ok": 603,
       "digits_tot": 603,
       "solved": 20,
-      "time_sum": 1.309586319985101
+      "time_sum": 1.238854536000872
     },
     "angle2_tilted": {
       "cases": 20,
@@ -33,7 +33,7 @@
       "digits_ok": 603,
       "digits_tot": 603,
       "solved": 20,
-      "time_sum": 1.1772164950089063
+      "time_sum": 1.255720884000766
     }
   },
   "module_checks": {

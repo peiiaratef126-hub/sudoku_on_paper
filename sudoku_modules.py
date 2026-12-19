@@ -175,9 +175,15 @@ def detect_grid_contour(
 class GridFinder:
     """Finds the Sudoku grid and stabilizes its 4 corners via a 5-frame moving average."""
 
-    def __init__(self, buffer_size: int = 5, jump_threshold: float = 65.0) -> None:
+    def __init__(
+        self,
+        buffer_size: int = 5,
+        jump_threshold: float = 65.0,
+        still_ratio: float = 0.008,
+    ) -> None:
         self.buffer_size = buffer_size
         self.jump_threshold = jump_threshold
+        self.still_ratio = still_ratio
         self.corner_buffer: deque = deque(maxlen=buffer_size)
         self.missed_frames = 0
         self.last_raw_contour: Optional[np.ndarray] = None
@@ -214,7 +220,10 @@ class GridFinder:
         if len(self.corner_buffer) > 0:
             prev_mean = np.mean(self.corner_buffer, axis=0)
             displacement = float(np.mean(np.linalg.norm(corners - prev_mean, axis=1)))
-            if displacement > self.jump_threshold:
+            # Only average while the page is held still: when it moves, the mean lags behind
+            # the real grid and cells get cut across grid lines (empty cells read as 1, digits lost).
+            grid_side = float(np.mean(_quad_edge_lengths(corners)))
+            if displacement > self.jump_threshold or displacement > self.still_ratio * grid_side:
                 self.corner_buffer.clear()
 
         self.corner_buffer.append(corners)
@@ -480,8 +489,10 @@ def _extract_hole_descriptors(tight_patch: np.ndarray) -> Tuple[bool, float, int
     if not holes:
         return False, 0.0, 0
 
-    _, primary_cy = max(holes, key=lambda item: item[0])
-    return True, float(np.clip(primary_cy, 0.0, float(h))), len(holes)
+    primary_score, primary_cy = max(holes, key=lambda item: item[0])
+    # Ignore compression pinholes that are tiny next to the main loop (keeps both loops of an 8).
+    hole_count = sum(1 for score, _ in holes if score >= 0.15 * primary_score)
+    return True, float(np.clip(primary_cy, 0.0, float(h))), hole_count
 
 
 def preprocess_cell_digit(
@@ -570,6 +581,12 @@ def preprocess_cell_digit(
     has_hole, hole_cy, hole_count = _extract_hole_descriptors(tight_patch)
     top_ink = float(np.count_nonzero(tight_patch[: h // 2, :]))
     bottom_ink = float(np.count_nonzero(tight_patch[(h + 1) // 2 :, :]))
+    # Upper-middle band split left/right: a 6 is open on the right there, an 8 is closed on both sides.
+    upper_band = tight_patch[int(0.2 * h) : int(0.45 * h), :]
+    upper_right = upper_band[:, int(0.55 * w) :]
+    upper_left = upper_band[:, : int(0.45 * w)]
+    upper_right_ink = float(np.count_nonzero(upper_right)) / float(max(upper_right.size, 1))
+    upper_left_ink = float(np.count_nonzero(upper_left)) / float(max(upper_left.size, 1))
 
     # Downsample to 8x8 and binarize to a 64-feature binary patch.
     patch_8x8 = cv2.resize(square_canvas, (8, 8), interpolation=cv2.INTER_AREA)
@@ -587,6 +604,8 @@ def preprocess_cell_digit(
         "hole_count": float(hole_count),
         "top_ink": top_ink,
         "bottom_ink": bottom_ink,
+        "upper_right_ink": upper_right_ink,
+        "upper_left_ink": upper_left_ink,
     }
     return binary_8x8, info
 
@@ -776,7 +795,7 @@ class DigitReader:
         info: Dict[str, float],
         handwriting_mode: bool = False,
     ) -> Tuple[int, float]:
-        """Disambiguate 1 vs 6/8/9 and 6 vs 9 using aspect ratio, RETR_CCOMP hole position, and top/bottom ink distribution."""
+        """Disambiguate 1 vs 6/8/9, 5/8 vs 6 and 6 vs 9 using aspect ratio, RETR_CCOMP hole position, and top/bottom ink distribution."""
         aspect_ratio = float(info.get("aspect_ratio", 0.0))
         has_hole = float(info.get("has_hole", 0.0)) >= 0.5
         hole_cy = float(info.get("hole_cy", 0.0))
@@ -790,6 +809,22 @@ class DigitReader:
         if pred in (6, 8, 9) and aspect_ratio < one_max_ar and not has_hole:
             return 1, max(conf, 0.78)
         if pred == 1 and aspect_ratio >= 0.52 and has_hole and hole_cy > 0.48 * digit_h:
+            return 6, max(conf, 0.78)
+
+        # 5 vs 6: a printed 5 never has a closed loop, but the 6 loop often closes up in the 8x8 patch
+        if pred in (1, 5) and has_hole and hole_count == 1 and hole_cy > 0.55 * digit_h:
+            return 6, max(conf, 0.78)
+        # 8 vs 6: thin fonts lose the 6 hook gap in the 8x8 patch; an 8 keeps its upper-right stroke
+        upper_right_ink = float(info.get("upper_right_ink", 0.0))
+        upper_left_ink = float(info.get("upper_left_ink", 0.0))
+        if (
+            pred == 8
+            and has_hole
+            and hole_count == 1
+            and hole_cy > 0.55 * digit_h
+            and upper_left_ink > 0.0
+            and upper_right_ink < 0.65 * upper_left_ink
+        ):
             return 6, max(conf, 0.78)
 
         # 6 vs 9 (and single-hole 8) disambiguation via top-vs-bottom ink balance and hole vertical center

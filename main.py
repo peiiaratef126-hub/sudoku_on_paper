@@ -1,9 +1,11 @@
 """Interactive Sudoku on Paper Application (Live Camera & Static Image Modes).
 
-Supports live webcam capture, static image fallback (--image), interactive
-native file picker upload ([o]), seamless switching back to live webcam ([v]),
-saving solved output ([w]), real-time 5-frame corner/OCR stabilization, cached
-MRV backtracking solution, and interactive modes [s], [c], [h], [t], [m], [r], [q].
+Supports live webcam capture (with pre-capture camera consent prompt /
+--yes-consent), static image fallback (--image), interactive native file
+picker upload ([o]), seamless switching back to live webcam ([v]), saving
+solved output ([w]), real-time 5-frame corner/OCR stabilization, cached MRV
+backtracking solution, and interactive modes [s], [c], [h], [t], [p], [m],
+[r], [q] (plus --handwriting CLI mode).
 """
 
 import argparse
@@ -44,6 +46,46 @@ from sudoku_modules import (
 # PERSON 5b - App shell
 # Owns: CLI flags, OpenCV GUI display probe, native image dialog, startup launcher UI, and interactive window/CLI loop.
 # ==================================================
+
+
+# Arabic (101) keyboard layout -> same physical Latin key. On Windows, OpenCV's waitKey
+# returns the Arabic letter as a cp1256 byte, so shortcuts break when the Arabic layout is active.
+_ARABIC_LAYOUT_KEYS = {
+    "ض": "q", "ص": "w", "ث": "e", "ق": "r", "ف": "t", "غ": "y", "ع": "u", "ه": "i",
+    "خ": "o", "ح": "p", "ش": "a", "س": "s", "ي": "d", "ب": "f", "ل": "g", "ا": "h",
+    "ت": "j", "ن": "k", "م": "l", "ئ": "z", "ء": "x", "ؤ": "c", "ر": "v", "ى": "n", "ة": "m",
+}
+_ARABIC_KEY_BYTES = {
+    ar.encode("cp1256")[0]: latin for ar, latin in _ARABIC_LAYOUT_KEYS.items()
+}
+
+
+def _pressed_latin_key() -> Optional[str]:
+    """Windows only: read the physical letter key currently held down (layout independent)."""
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+
+        user32 = ctypes.windll.user32
+        for letter in "qwertyuiopasdfghjklzxcvbnm":
+            if user32.GetAsyncKeyState(ord(letter.upper())) & 0x8000:
+                return letter
+    except Exception:
+        return None
+    return None
+
+
+def key_to_char(key: int) -> str:
+    """Return the lowercase shortcut char for a waitKey code (works with Arabic keyboard layout too)."""
+    code = key & 0xFF
+    if code in _ARABIC_KEY_BYTES:
+        return _ARABIC_KEY_BYTES[code]
+    ch = chr(code).lower()
+    # Non-Latin layouts that the window cannot encode arrive as '?' or a high byte.
+    if code >= 128 or (ch == "?" and key >= 0):
+        return _pressed_latin_key() or ch
+    return ch
 
 
 def parse_args() -> argparse.Namespace:
@@ -361,7 +403,7 @@ def select_startup_mode() -> Tuple[str, Optional[str]]:
                     cv2.destroyAllWindows()
                     return "quit", None
                 if key >= 0:
-                    ch = chr(key & 0xFF).lower()
+                    ch = key_to_char(key)
                     if ch == "1":
                         state["action"] = "camera"
                     elif ch in ("2", "o"):
@@ -420,6 +462,7 @@ class AppController:
         self.last_corners: Optional[np.ndarray] = None
         self.last_display: Optional[np.ndarray] = None
         self.last_printed_minimal: bool = False
+        self.frames_since_ocr: int = 0
         self.fps_smoothed: float = 0.0
         self.source_mode: str = "camera"  # 'camera' or 'image'
         self.static_image: Optional[np.ndarray] = None
@@ -435,6 +478,7 @@ class AppController:
         self.last_warped = None
         self.last_matrix_fwd = None
         self.last_printed_minimal = False
+        self.frames_since_ocr = 0
 
     def load_image_file(self, image_path: str, reset_to_solve: bool = True) -> bool:
         """Reset cache, load a Sudoku image from disk, and immediately run full solve pipeline."""
@@ -524,11 +568,16 @@ class AppController:
 
         # Decide whether OCR is needed on this frame:
         # Always run OCR if solution is not yet cached, or in Checker/Train/Minimal modes.
+        # In Solve mode keep a light OCR pass (every 5th frame) so a better read can refresh the cache.
+        self.frames_since_ocr += 1
         need_ocr = (
             self.session.cached_solution is None
             or self.session.mode in ("c", "t")
             or (self.session.mode == "m" and not self.last_printed_minimal)
+            or (self.session.mode == "s" and not is_static and self.frames_since_ocr >= 5)
         )
+        if need_ocr:
+            self.frames_since_ocr = 0
 
         read_grid = self.last_live_grid
         confidences = None
@@ -577,15 +626,35 @@ class AppController:
                 else:
                     report.ok = False
                     report.warnings.append("Unsolvable Sudoku read - verify digits or use [t] Train")
+        elif (
+            self.session.mode == "s"
+            and need_ocr
+            and voter_ready
+            and report.ok
+            and read_grid is not None
+            and self.session.cached_clues is not None
+        ):
+            # Re-solve when a stable read sees more clues than the cached board
+            # (e.g. part of the grid was out of view when the first solution was cached).
+            clues_to_solve = report.resolved_grid if report.resolved_grid is not None else read_grid
+            new_count = int(np.count_nonzero(clues_to_solve))
+            if new_count > int(np.count_nonzero(self.session.cached_clues)):
+                solved, solution = solve_sudoku(clues_to_solve)
+                if solved and solution is not None:
+                    self.session.cached_clues = clues_to_solve.copy()
+                    self.session.cached_solution = solution
+                    self.session.status_note = f"Re-solved ({new_count} clues cached)"
 
-        # PERSON 5, 6, 7: Render active mode overlay on 450x450 canvas.
+        # Render active mode overlay on 450x450 canvas.
         overlay = np.zeros((WARP_SIZE, WARP_SIZE, 3), dtype=np.uint8)
         if self.session.mode == "s":
+            # PERSON 5 - Solver and screen
             if self.session.cached_solution is not None and self.session.cached_clues is not None:
                 render_solution_overlay(overlay, self.session.cached_clues, self.session.cached_solution)
             elif read_grid is not None:
                 render_scanning_overlay(overlay, read_grid, confidences)
         elif self.session.mode == "c":
+            # PERSON 6 - Checker
             if read_grid is not None:
                 wrong_cells, correct_cells = check_user_entries(
                     read_grid, self.session.cached_clues, self.session.cached_solution
@@ -597,6 +666,7 @@ class AppController:
             if self.session.cached_solution is None and read_grid is not None:
                 render_scanning_overlay(overlay, read_grid, confidences)
         elif self.session.mode == "h":
+            # PERSON 7 - Hint mode
             if self.session.cached_solution is not None and self.session.cached_clues is not None:
                 if not self.session.revealed_hints:
                     reveal_next_hint(
@@ -610,9 +680,11 @@ class AppController:
             elif read_grid is not None:
                 render_scanning_overlay(overlay, read_grid, confidences)
         elif self.session.mode == "t":
+            # PERSON 3/4 - Digit reader / Dataset lead
             if read_grid is not None:
                 render_train_overlay(overlay, read_grid, self.session.selected_cell)
         elif self.session.mode == "m":
+            # PERSON 5 - Solver and screen (minimal print)
             if read_grid is not None and not self.last_printed_minimal:
                 print("\n=== Minimal Working Version: Detected 9x9 Grid ===")
                 print(format_grid_ascii(read_grid))
@@ -663,10 +735,12 @@ class AppController:
         # Mixed roles dispatched by key: [c] activates PERSON 6 (Checker mode); [h] triggers PERSON 7 (Hint mode step); [p] toggles PERSON 8 (Handwriting/pencil runtime path); [t] and digit keys [1]-[9] trigger PERSON 3/4 online teaching (teach_cell -> user_taught.npz); [o]/[v] invoke PERSON 5b app shell source/dialog helpers; [s]/[r]/[m]/[w]/[q] belong to PERSON 5.
         if key < 0:
             return True
-        ch = chr(key & 0xFF).lower()
+        ch = key_to_char(key)
 
+        # PERSON 5 - Solver and screen
         if ch == "q" or key == 27:
             return False
+        # PERSON 5b - App shell
         if ch == "o":
             selected = open_image_dialog()
             if selected:
@@ -674,6 +748,7 @@ class AppController:
             else:
                 self.session.status_note = "Open image cancelled"
             return True
+        # PERSON 5b - App shell
         if ch == "v":
             self.reset_pipeline_state()
             self.source_mode = "camera"
@@ -681,20 +756,25 @@ class AppController:
             self.static_image_path = None
             self.session.status_note = "Live webcam active"
             return True
+        # PERSON 5 - Solver and screen
         if ch == "w":
             self.save_solved_image("solved_output.png")
             return True
+        # PERSON 5 - Solver and screen
         if ch == "r":
             self.reset_pipeline_state()
             return True
+        # PERSON 5 - Solver and screen
         if ch == "s":
             self.session.mode = "s"
             self.session.status_note = "Solve mode active"
             return True
+        # PERSON 6 - Checker
         if ch == "c":
             self.session.mode = "c"
             self.session.status_note = "Checker mode active"
             return True
+        # PERSON 7 - Hint mode
         if ch == "h":
             self.session.mode = "h"
             if self.session.cached_solution is not None and self.session.cached_clues is not None:
@@ -714,10 +794,12 @@ class AppController:
             else:
                 self.session.status_note = "Hint mode queued - scanning puzzle..."
             return True
+        # PERSON 3/4 - Digit reader / Dataset lead
         if ch == "t":
             self.session.mode = "t"
             self.session.status_note = "Train mode: click any cell and press 1-9"
             return True
+        # PERSON 8 - Handwriting
         if ch == "p":
             enabled = not self.digit_reader.handwriting_mode
             self.digit_reader.set_handwriting_mode(enabled)
@@ -733,6 +815,7 @@ class AppController:
                 else "Handwriting mode OFF (printed)"
             )
             return True
+        # PERSON 5 - Solver and screen
         if ch == "m":
             self.session.mode = "m"
             self.last_printed_minimal = False
@@ -745,6 +828,7 @@ class AppController:
                 self.session.status_note = "Printed 81 cells to console"
             return True
 
+        # PERSON 3/4 - Digit reader / Dataset lead
         # Live KNN training when user presses keys 1-9 in Train/Correct mode.
         if self.session.mode == "t" and ch in "123456789":
             if self.session.selected_cell is not None and self.last_warped is not None:
@@ -775,7 +859,7 @@ def request_camera_consent(preapproved: bool = False) -> bool:
     if preapproved:
         return True
 
-    msg_line1 = "Nothing is recorded or saved unless you press a save key ([w])."
+    msg_line1 = "No video recorded; nothing saved unless you press [w] or teach [t]."
     msg_line2 = "Only people who agreed to be visible may be in camera view."
     print("\n=== Camera Privacy & Consent (Person 10) ===")
     print(f"  * {msg_line1}")
@@ -900,7 +984,7 @@ def request_camera_consent(preapproved: bool = False) -> bool:
                 state["decision"] = False
                 break
             if key >= 0:
-                ch = chr(key & 0xFF).lower()
+                ch = key_to_char(key)
                 if ch == "y" or key in (10, 13):
                     state["decision"] = True
                 elif ch in ("n", "q") or key == 27:
@@ -1009,7 +1093,7 @@ def run_interactive_loop(args: argparse.Namespace, controller: AppController) ->
                 if consent_declined:
                     break
             # Pump events briefly after modal file dialog or source switch so Wayland/GTK stays responsive.
-            if prev_source != controller.source_mode or (key >= 0 and chr(key & 0xFF).lower() == "o"):
+            if prev_source != controller.source_mode or (key >= 0 and key_to_char(key) == "o"):
                 cv2.waitKey(1)
     finally:
         if cap is not None:

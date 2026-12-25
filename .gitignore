@@ -1,0 +1,32 @@
+# Python bytecode and virtual environments
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+venv/
+.venv/
+
+# Environment variables and secrets
+.env
+.env.*
+*.key
+*.pem
+*api_key*
+*secret*
+*password*
+*token*
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Personal photos, face data, and attendance records
+personal_photos/
+*face*
+*attendance*
+
+# Local runtime screenshot output
+solved_output.png
+
+# Note: Gitignore does not filter by file size; keep files over 100 MB out of the repository manually.

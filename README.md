@@ -1,5 +1,7 @@
 # Sudoku on Paper
 
+**[▶ Play online](https://sudokuonpaper-h4tr66s9d2ghv3m56cmaei.streamlit.app)**
+
 Real-time Sudoku solver for puzzles printed on paper (or shown on a screen). The program finds the grid through a webcam or in an image, corrects the perspective, reads the digits, solves the puzzle and draws the solution back on top of the paper.
 
 Computational Perception — practical project. Built with classical computer vision only: Python, OpenCV, NumPy and scikit-learn (KNN). No deep learning and no external OCR engines.
